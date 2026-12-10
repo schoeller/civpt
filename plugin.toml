@@ -1,0 +1,12 @@
+[plugin]
+id = "civpt.sample"
+name = "COGO Point Editor"
+version = "0.1.0"
+description = "Sample plugin: a dockable editor for COGO points"
+license = "GPL-3.0-only"
+
+[opencad]
+api_version = 55
+ribbon_order = 120
+command_prefixes = ["CIVPT_"]
+xdata_apps = []

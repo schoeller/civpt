@@ -1,0 +1,17 @@
+[package]
+name = "civpt_sample"
+version = "0.1.0"
+edition = "2021"
+description = "COGO point editor sample plugin for OpenCAD Studio"
+license = "GPL-3.0-only"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ocs_plugin_api = { path = "../../crates/ocs_plugin_api", features = ["host"] }
+# Already a dependency of the contract crate: the arguments and summaries of
+# the operations are JSON text.
+serde_json = "1"
