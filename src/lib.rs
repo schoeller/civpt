@@ -7,6 +7,12 @@
 //! The plugin holds no widgets and no model data. Its panel holds a table
 //! that the host serves and writes. The plugin reads and writes points only
 //! through the operations of the host.
+//!
+//! One plugin process serves every open drawing. The host hands a request
+//! path over with each call and, since API v56, with each notification; a
+//! request made through it reaches the drawing the call or notification
+//! belongs to. The editor keeps what it holds per drawing and shows one
+//! drawing, the one in front.
 
 mod bus;
 mod dialogs;
@@ -15,28 +21,14 @@ mod editor;
 mod fake;
 mod ops;
 
-use bus::{HostBus, SenderBus};
-use editor::State;
+use bus::HostBus;
+use editor::{Drawing, State, PANEL_ID};
 use ocs_plugin_api::dialog::DialogValue;
-use ocs_plugin_api::host::{
-    BuiltinPlugin, HostApi, HostNotification, PluginRequestSender, PluginTool,
-};
-use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+use ocs_plugin_api::host::{BuiltinPlugin, HostApi, HostNotification, PluginTool};
 use ocs_plugin_api::manifest::{ApiVersion, PluginManifest};
 use ocs_plugin_api::ribbon::{CadModule, IconKind, ModuleEvent, RibbonGroup, RibbonItem, ToolDef};
-use std::sync::Mutex;
-
-/// The tab a notification names; `None` for one of the application.
-fn tab_of(notification: &HostNotification) -> Option<u64> {
-    match notification {
-        HostNotification::EntityActivated { tab_id, .. }
-        | HostNotification::DocumentChangedDelta { tab_id, .. }
-        | HostNotification::DocumentOpened { tab_id }
-        | HostNotification::DocumentTabClosed { tab_id }
-        | HostNotification::SelectionChangedDigest { tab_id, .. } => Some(*tab_id),
-        _ => None,
-    }
-}
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard};
 
 static MANIFEST: PluginManifest = PluginManifest {
     id: "civpt.sample",
@@ -55,85 +47,58 @@ static DECLARATIONS: &str = r#"{"capabilities":["entity.write.cogo_point@1"]}"#;
 /// The icon of the ribbon button (16 x 16, one pixel lines).
 static ICON: &[u8] = include_bytes!("../point_editor.svg");
 
-/// Most notifications of tabs without a sender that may wait for one; the
-/// oldest is dropped when more arrive.
-const MAX_WAITING: usize = 50;
-
 struct PointEditor {
+    /// The state of the drawing in front.
     state: Mutex<State>,
-    /// A request sender for each tab the host called the plugin in, oldest
-    /// first. A sender serves the drawing of the tab it was made for: used
-    /// for another tab, its requests read or write that other drawing. The
-    /// tab is `None` when the host names none.
-    senders: Mutex<Vec<(Option<u64>, Box<dyn PluginRequestSender>)>>,
-    /// Notifications of a tab that has no sender yet. They are handled when
-    /// the host next calls the plugin in that tab.
-    waiting: Mutex<Vec<HostNotification>>,
+    /// What the editor holds of each other open drawing, by its tab.
+    others: Mutex<HashMap<u64, Drawing>>,
 }
 
 impl PointEditor {
     fn new() -> Self {
         Self {
             state: Mutex::new(State::new()),
-            senders: Mutex::new(Vec::new()),
-            waiting: Mutex::new(Vec::new()),
+            others: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Call `f` with a request sender for the tab the host just called the
-    /// plugin in, and keep the sender for the notifications of that tab.
-    /// Answers whether a sender exists.
-    fn call_in_tab(&self, host: &dyn HostApi, f: impl FnOnce(&mut dyn PluginRequestSender)) -> bool {
-        let Some(mut sender) = host.plugin_request_sender() else {
-            return false;
-        };
-        // The tab the sender serves: this question names no tab, so the host
-        // answers the one it works on.
-        let tab = match sender.request(PluginRequest::GetTabId) {
-            Ok(PluginResponse::TabId(tab)) => Some(tab),
-            _ => None,
-        };
-        f(sender.as_mut());
-        let mut senders = lock(&self.senders);
-        senders.retain(|(known, _)| *known != tab);
-        senders.push((tab, sender));
-        drop(senders);
-        self.handle_waiting(tab);
-        true
+    /// Make the drawing of `tab` the drawing in front and answer its state:
+    /// what is held of the drawing in front is put away, and what was put away
+    /// for this drawing comes back. A call of the host names the tab of the
+    /// drawing it is made for; `TabActivated` names the one in front.
+    fn drawing(&self, tab: u64) -> MutexGuard<'_, State> {
+        let mut state = lock(&self.state);
+        let mut others = lock(&self.others);
+        state.swap(tab, &mut others);
+        state
     }
 
-    /// Handle the notification: through the sender of the tab it names, when
-    /// the host made one. A notification of a tab without a sender waits: a
-    /// sender of another tab would act on that other drawing.
-    fn deliver(&self, notification: HostNotification) {
-        let tab = tab_of(&notification);
-        let senders = lock(&self.senders);
-        let newest = senders.len().checked_sub(1);
-        let found = match tab {
-            Some(tab) => match senders.iter().rposition(|(known, _)| *known == Some(tab)) {
-                Some(found) => Some(found),
-                None if newest.is_some_and(|index| senders[index].0.is_some()) => {
-                    let mut waiting = lock(&self.waiting);
-                    if waiting.len() == MAX_WAITING {
-                        waiting.remove(0);
-                    }
-                    waiting.push(notification);
-                    return;
-                }
-                // The host names no tab: the newest sender is the one.
-                None => newest,
-            },
-            None => newest,
-        };
-        let Some(found) = found else {
+    /// A notification of the host, with the request path of the drawing it
+    /// is about. The editor follows the drawing the host says is in front
+    /// (`TabActivated`, or the tab a call of the host names); a notification
+    /// about another drawing changes nothing that is shown.
+    fn notified(&self, host: &mut dyn HostApi, notification: HostNotification) {
+        let mut bus = HostBus(host);
+        let front = lock(&self.state).front();
+        let tab = notification.tab().unwrap_or_else(|| front.unwrap_or_default());
+        if front.is_some_and(|front| front != tab)
+            && !matches!(&notification, HostNotification::TabActivated { .. })
+        {
+            // The document of another tab was replaced or its tab closed:
+            // what was put away for that tab is no longer valid.
+            if matches!(
+                &notification,
+                HostNotification::DocumentOpened { .. } | HostNotification::DocumentTabClosed { .. }
+            ) {
+                lock(&self.others).remove(&tab);
+            }
             return;
-        };
-        let mut state = lock(&self.state);
-        let mut bus = SenderBus {
-            sender: senders[found].1.as_ref(),
-        };
+        }
+        let mut state = self.drawing(tab);
         match notification {
-            // A row of the table was activated; the action carries the
+            // Another drawing is in front.
+            HostNotification::TabActivated { .. } => state.in_front(&mut bus),
+            // A row of the table was clicked: the action carries the
             // reference and the kind of the row's object.
             HostNotification::PanelAction {
                 panel_id,
@@ -141,17 +106,20 @@ impl PointEditor {
                 value: Some(DialogValue::Fields(fields)),
                 ..
             } => {
-                if panel_id == editor::PANEL_ID {
+                if panel_id == PANEL_ID {
                     state.panel_action(&mut bus, &action, fields);
                 }
             }
-            HostNotification::DocumentOpened { tab_id } => state.document_opened(&mut bus, tab_id),
-            HostNotification::DocumentTabClosed { tab_id } => state.tab_closed(&mut bus, tab_id),
+            // A whole document became resident in the tab in front: the new
+            // document has nothing of the document before.
+            HostNotification::DocumentOpened { .. } => state.document_opened(&mut bus),
+            // The drawing in front was closed: the editor holds nothing of
+            // it until the host says which drawing is in front.
+            HostNotification::DocumentTabClosed { .. } => state.tab_closed(&mut bus),
             // The drawing changed: the points are listed again when one may
             // have changed. Records are changes of XRecords; a point keeps
             // its values in fields.
             HostNotification::DocumentChangedDelta {
-                tab_id,
                 added,
                 modified,
                 deleted,
@@ -159,40 +127,21 @@ impl PointEditor {
                 ..
             } => state.document_changed(
                 &mut bus,
-                tab_id,
                 &added,
                 &modified,
                 &deleted,
                 full_refresh_required,
             ),
-            HostNotification::SelectionChangedDigest {
-                tab_id,
-                revision,
-                count,
-            } => state.selection_changed(&mut bus, tab_id, revision, count),
+            // The selection of the drawing changed.
+            HostNotification::SelectionChangedDigest { revision, count, .. } => {
+                state.selection_changed(&mut bus, revision, count)
+            }
             // An entity was activated by a double-click in the drawing: a
             // point is selected and the editor opens on it.
-            HostNotification::EntityActivated {
-                tab_id,
-                handle,
-                kind,
-            } => state.entity_activated(&mut bus, tab_id, handle, &kind),
+            HostNotification::EntityActivated { handle, kind, .. } => {
+                state.entity_activated(&mut bus, handle, &kind)
+            }
             _ => {}
-        }
-    }
-
-    /// Handle the notifications that waited for a sender of `tab`, in the
-    /// order they came.
-    fn handle_waiting(&self, tab: Option<u64>) {
-        let waiting = {
-            let mut waiting = lock(&self.waiting);
-            let (mine, rest): (Vec<_>, Vec<_>) =
-                waiting.drain(..).partition(|notice| tab_of(notice) == tab);
-            *waiting = rest;
-            mine
-        };
-        for notification in waiting {
-            self.deliver(notification);
         }
     }
 }
@@ -211,22 +160,28 @@ impl BuiltinPlugin for PointEditor {
     }
 
     fn on_load(&mut self, host: &mut dyn HostApi) {
-        self.call_in_tab(host, |_| ());
-        // The panel is registered for the open drawing's read grant. When
-        // no drawing is open, it is registered when one opens.
-        lock(&self.state).start(&mut HostBus(host));
+        let tab = host.tab_id();
+        let mut bus = HostBus(host);
+        let mut state = self.drawing(tab);
+        state.in_front(&mut bus);
     }
 
-    fn on_notification(&mut self, _command_id: Option<u64>, notification: HostNotification) {
-        self.deliver(notification);
+    fn on_notification_with_host(
+        &mut self,
+        host: &mut dyn HostApi,
+        _command_id: Option<u64>,
+        notification: HostNotification,
+    ) {
+        self.notified(host, notification);
     }
 
+    /// A command runs in the drawing the host makes the call for: the
+    /// drawing in front.
     fn dispatch(&self, host: &mut dyn HostApi, cmd: &str) -> bool {
-        // A command runs in the drawing in front: that drawing's sender
-        // serves the notifications from now on.
-        self.call_in_tab(host, |_| ());
-        let mut state = lock(&self.state);
-        state.run(&mut HostBus(host), cmd)
+        let tab = host.tab_id();
+        let mut bus = HostBus(host);
+        let mut state = self.drawing(tab);
+        state.run(&mut bus, cmd)
     }
 
     /// The tool that lets a script read what the editor holds.
@@ -250,14 +205,15 @@ impl BuiltinPlugin for PointEditor {
         if name != "civpt_state" {
             return Err(format!("unknown tool '{name}'"));
         }
-        self.call_in_tab(host, |_| ());
-        let mut state = lock(&self.state);
-        Ok(state.report(&mut HostBus(host)).to_string())
+        let tab = host.tab_id();
+        let mut bus = HostBus(host);
+        let mut state = self.drawing(tab);
+Ok(state.report(&mut bus).to_string())
     }
 }
 
 /// Take a lock of the plugin; a lock left by a panic is still taken.
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 

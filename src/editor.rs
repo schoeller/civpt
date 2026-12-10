@@ -26,6 +26,18 @@ const MAX_NUMBER: f64 = 2_147_483_647.0;
 const SHOW_COORDINATES: bool = true;
 
 /// The editor's state.
+/// What the editor holds of one drawing while another one is in front: its
+/// grant, its selected point, what it last said, and the revisions it knows.
+#[derive(Default)]
+pub struct Drawing {
+    grant: Option<String>,
+    selected: Option<(String, u64)>,
+    message: String,
+    rev: u64,
+    table_rev: u64,
+    last_selection: Option<u64>,
+}
+
 #[derive(Default)]
 pub struct State {
     /// The read grant of the drawing (API 52); every read and the panel
@@ -40,10 +52,12 @@ pub struct State {
     /// How often the table was loaded; a panel with another count is
     /// registered again, which loads the table's first page.
     loads: u64,
-    /// Whether the host holds the panel for the grant of `grant`.
-    registered: Option<String>,
+    /// The drawing and the grant the host holds the panel for: a drawing's
+    /// grant serves its pages, so a panel registered for one drawing is not
+    /// registered for the next one in front.
+    registered: Option<(Option<u64>, String)>,
     /// The tab and revision of the last selection digest handled.
-    last_selection: Option<(u64, u64)>,
+    last_selection: Option<u64>,
     /// The tab of the drawing the editor works on; `None` until the host
     /// named one.
     tab: Option<u64>,
@@ -95,6 +109,64 @@ impl State {
     }
 
     // ---- the panel -----------------------------------------------------
+
+    /// The tab of the drawing in front; `None` until the host named one.
+    pub fn front(&self) -> Option<u64> {
+        self.tab
+    }
+
+    /// Put away what the editor holds of the drawing in front, for the
+    /// drawing to be worked on again later.
+    pub fn leave(&mut self) -> Drawing {
+        Drawing {
+            grant: self.grant.take(),
+            selected: self.selected.take(),
+            message: std::mem::take(&mut self.message),
+            rev: std::mem::take(&mut self.rev),
+            table_rev: std::mem::take(&mut self.table_rev),
+            last_selection: self.last_selection.take(),
+        }
+    }
+
+    /// Hold what was put away for the drawing of tab `tab` (nothing when that
+    /// is `None`), and make it the drawing in front.
+    pub fn enter(&mut self, tab: u64, drawing: Drawing) {
+        let Drawing { grant, selected, message, rev, table_rev, last_selection } = drawing;
+        self.tab = Some(tab);
+        self.grant = grant;
+        self.selected = selected;
+        self.message = if message.is_empty() { START_MESSAGE.to_owned() } else { message };
+        self.rev = rev;
+        self.table_rev = table_rev;
+        self.last_selection = last_selection;
+    }
+
+    /// Make the drawing of tab `tab` the drawing in front: what is held of
+    /// the drawing in front is put away among `held`, and what was put away
+    /// for this drawing comes back. Answers whether the drawing in front
+    /// changed.
+    pub fn swap(&mut self, tab: u64, held: &mut HashMap<u64, Drawing>) -> bool {
+        if self.tab == Some(tab) {
+            return false;
+        }
+        let left = self.tab.take();
+        let drawing = self.leave();
+        if let Some(left) = left {
+            held.insert(left, drawing);
+        }
+        let drawing = held.remove(&tab).unwrap_or_default();
+        self.enter(tab, drawing);
+        true
+    }
+
+    /// What the panel's status shows: the message of the drawing in front.
+    pub fn show(&mut self, bus: &mut dyn Bus) {
+        if self.registered.is_none() {
+            return;
+        }
+        let text = DialogValue::Text(self.message.clone());
+        bus.update_panel(PANEL_ID, HashMap::from([("status".to_owned(), text)]));
+    }
 
     /// The panel: its texts, its buttons and the table of the points.
     fn panel(&self, grant: &str) -> PanelDef {
@@ -152,18 +224,22 @@ impl State {
     /// the host holds for another grant (another drawing, a grant that
     /// expired) is registered again.
     fn ensure_panel(&mut self, bus: &mut dyn Bus) -> bool {
-        if self.registered.is_none() {
+        if let Some(grant) = self.grant.as_ref() {
+            if self.registered == Some((self.tab, grant.clone())) {
+                return true;
+            }
+        } else {
             self.acquire_grant(bus);
         }
         let Some(grant) = self.grant.clone() else {
             self.say(bus, "The host gave no read grant. Open a drawing, then press Refresh.");
             return false;
         };
-        if self.registered.as_deref() == Some(grant.as_str()) {
-            return true;
-        }
         if bus.register_panel(self.panel(&grant)) {
-            self.registered = Some(grant);
+            self.registered = Some((self.tab, grant.clone()));
+            // The registration loads the table: it shows the drawing's
+            // revision now.
+            self.table_rev = self.drawing_revision(bus).unwrap_or(self.table_rev);
             true
         } else {
             self.say(bus, "The host did not take the panel. Press Refresh.");
@@ -183,11 +259,7 @@ impl State {
     /// Show a message in the panel.
     fn say(&mut self, bus: &mut dyn Bus, text: &str) {
         self.message = text.chars().take(300).collect();
-        if self.registered.is_none() {
-            return;
-        }
-        let text = DialogValue::Text(self.message.clone());
-        bus.update_panel(PANEL_ID, HashMap::from([("status".to_owned(), text)]));
+        self.show(bus);
     }
 
     /// Show a refusal.
@@ -411,18 +483,16 @@ impl State {
     /// point is selected and the editor opens on it; an entity of another
     /// kind changes nothing. The double-click asks for the editor: the
     /// point is read and the document is not written.
-    pub fn entity_activated(&mut self, bus: &mut dyn Bus, tab_id: u64, handle: Handle, kind: &str) {
+    pub fn entity_activated(&mut self, bus: &mut dyn Bus, handle: Handle, kind: &str) {
         if kind != "cogo_point" {
             return;
         }
-        // The double-click came from the drawing in front.
-        self.follow(tab_id);
         bus.toggle_panel(PANEL_ID, Some(true));
         if !self.ensure_panel(bus) {
             return;
         }
         let reference = format!("{handle:X}");
-        self.note(format!("the point {reference} was double-clicked in tab {tab_id}"));
+        self.note(format!("the point {reference} was double-clicked"));
         match self.point(bus, &reference) {
             Ok(point) => self.select(bus, &point),
             Err(text) => self.say(bus, &text),
@@ -667,63 +737,58 @@ impl State {
 
     // ---- notifications of the host -------------------------------------
 
-    /// The plugin loaded (or a drawing opened): the panel is registered for
-    /// the drawing's read grant.
-    pub fn start(&mut self, bus: &mut dyn Bus) {
-        self.registered = None;
+    /// A drawing was opened in the tab in front: the editor holds nothing of
+    /// the document before (the host replaced it) and its panel is registered
+    /// for the grant of the new one.
+    pub fn document_opened(&mut self, bus: &mut dyn Bus) {
+        self.hold_nothing();
         self.ensure_panel(bus);
     }
 
-    /// A drawing was opened: the editor holds nothing of the one before and
-    /// its panel is registered for the grant of the new one.
-    pub fn document_opened(&mut self, bus: &mut dyn Bus, tab_id: u64) {
-        self.tab = Some(tab_id);
-        self.forget_drawing();
-        self.ensure_panel(bus);
-    }
-
-    /// The drawing the editor works on was closed: the editor holds nothing
-    /// of it, and its panel is registered for the drawing in front.
-    pub fn tab_closed(&mut self, bus: &mut dyn Bus, tab_id: u64) {
-        if self.tab.is_some_and(|tab| tab != tab_id) {
-            return;
-        }
+    /// The drawing in front was closed: the editor holds nothing of it, and
+    /// its panel is registered for another drawing's grant, or none.
+    pub fn tab_closed(&mut self, bus: &mut dyn Bus) {
         self.tab = None;
-        self.forget_drawing();
+        self.hold_nothing();
         self.ensure_panel(bus);
     }
 
-    /// The drawing changed. The table is loaded again when a point of it may
-    /// have changed (see [`Self::points_changed`]), and a selected point that
-    /// was removed is no longer the selected one. The host also tells of the
-    /// write this editor made itself: the table shows that revision already,
-    /// and nothing is loaded again.
+    /// Hold nothing of the drawing in front: its selected point, its grant
+    /// and the panel registered for it.
+    fn hold_nothing(&mut self) {
+        self.selected = None;
+        self.message = START_MESSAGE.to_owned();
+        self.last_selection = None;
+        self.grant = None;
+        self.registered = None;
+    }
+
+    /// The drawing in front changed. The table is loaded again when a point
+    /// may have changed (see [`Self::points_changed`]), and a selected point
+    /// that was removed is no longer the selected one. The host also tells
+    /// of the write this editor made itself: the table shows that revision
+    /// already, and nothing is loaded again.
     pub fn document_changed(
         &mut self,
         bus: &mut dyn Bus,
-        tab_id: u64,
         added: &[Handle],
         modified: &[Handle],
         deleted: &[Handle],
         full_refresh: bool,
     ) {
-        let switched = self.follow(tab_id);
-        let changed = !switched && self.points_changed(bus, added, modified, deleted, full_refresh);
+        let changed = self.points_changed(bus, added, modified, deleted, full_refresh);
         self.note(format!(
-            "tab {tab_id}, the editor's tab {:?}: {} added, {} changed, {} removed: {}",
-            self.tab,
+            "{} added, {} changed, {} removed: {}",
             added.len(),
             modified.len(),
             deleted.len(),
-            if switched {
-                "another drawing is in front; the table is loaded again"
-            } else if changed {
+            if changed {
                 "a point may have changed; the table is loaded again"
             } else {
                 "no point changed"
             }
         ));
-        if !switched && !changed {
+        if !changed {
             return;
         }
         let removed = self.selected.as_ref().is_some_and(|(selected, _)| {
@@ -736,30 +801,6 @@ impl State {
             self.message = START_MESSAGE.to_owned();
         }
         self.reload(bus);
-    }
-
-    /// Make `tab_id` the drawing the editor works on. When it is not the one
-    /// it held — that one was closed, or the selection, a double-click or a
-    /// change came from the drawing in front — the editor forgets the one it
-    /// held and its panel needs a registration for the new one's grant.
-    /// Answers whether the drawing changed.
-    fn follow(&mut self, tab_id: u64) -> bool {
-        if self.tab == Some(tab_id) {
-            return false;
-        }
-        self.tab = Some(tab_id);
-        self.forget_drawing();
-        true
-    }
-
-    /// Hold nothing of a drawing: its selected point, its grant and the
-    /// panel registered for it.
-    fn forget_drawing(&mut self) {
-        self.selected = None;
-        self.message = START_MESSAGE.to_owned();
-        self.last_selection = None;
-        self.grant = None;
-        self.registered = None;
     }
 
     /// Whether a change of the drawing may change a point the table shows.
@@ -797,48 +838,56 @@ impl State {
         self.revision_moved(bus)
     }
 
-    /// Whether the drawing is at another revision than the one the table
-    /// shows. A resolve answers the revision and needs no read grant: the
-    /// handle it names is the drawing's first one, which names no point. A
-    /// resolve that does not run leaves the question open and the table as
-    /// it is.
+    /// The revision the drawing is at now, read with a resolve, which needs
+    /// no read grant: the null handle names no object and the answer names
+    /// the revision. `None` when the host did not answer.
+    fn drawing_revision(&mut self, bus: &mut dyn Bus) -> Option<u64> {
+        let request = ops::revision(self.next_id()).ok()?;
+        let answer = self.send(bus, &request).ok()?;
+        let (_, revision) = ops::read_resolved(&answer).ok()?;
+        self.rev = revision;
+        self.note(format!(
+            "the drawing is at revision {revision}; the table shows {}",
+            self.table_rev
+        ));
+        Some(revision)
+    }
+
+    /// Whether the drawing moved on since the table was loaded at its
+    /// revision. A revision the host does not answer leaves the question
+    /// open: the table is loaded again.
     fn revision_moved(&mut self, bus: &mut dyn Bus) -> bool {
-        let Ok(request) = ops::revision(self.next_id()) else {
-            return false;
-        };
-        let Ok(answer) = self.send(bus, &request) else {
-            return false;
-        };
-        match ops::read_resolved(&answer) {
-            Ok((_, revision)) => {
-                self.rev = revision;
-                self.note(format!(
-                    "the drawing is at revision {revision}; the table shows {}",
-                    self.table_rev
-                ));
-                revision != self.table_rev
-            }
-            Err(_) => true,
+        match self.drawing_revision(bus) {
+            Some(revision) => revision != self.table_rev,
+            None => true,
+        }
+    }
+
+    /// The drawing is in front (the plugin loaded, or the host announced that
+    /// the drawing came in front): the panel is registered for its grant,
+    /// its status shows, and its table is loaded again when the drawing moved
+    /// on since the table was loaded.
+    pub fn in_front(&mut self, bus: &mut dyn Bus) {
+        self.ensure_panel(bus);
+        self.show(bus);
+        if self.registered.is_some() && self.revision_moved(bus) {
+            self.reload(bus);
         }
     }
 
     /// The selection of the drawing changed: select the point when the
     /// selection holds exactly one COGO point.
-    pub fn selection_changed(&mut self, bus: &mut dyn Bus, tab_id: u64, revision: u64, count: u64) {
-        // The selection changed in the drawing in front.
-        if self.follow(tab_id) {
-            self.ensure_panel(bus);
-        }
-        if self.last_selection == Some((tab_id, revision)) {
+    pub fn selection_changed(&mut self, bus: &mut dyn Bus, revision: u64, count: u64) {
+        if self.last_selection == Some(revision) {
             return;
         }
-        self.last_selection = Some((tab_id, revision));
+        self.last_selection = Some(revision);
         if count == 0 {
             return;
         }
         let selected = bus.selection();
         self.note(format!(
-            "the selection in tab {tab_id} holds {} handle(s): {selected:?}",
+            "the selection holds {} handle(s): {selected:?}",
             selected.len()
         ));
         if selected.is_empty() {
@@ -1090,7 +1139,7 @@ mod tests {
         let mut host = FakeHost::with_points(205);
         host.rev = 7;
         let mut state = State::new();
-        state.start(&mut host);
+        state.in_front(&mut host);
         (state, host)
     }
 
@@ -1159,7 +1208,7 @@ mod tests {
         let mut state = State::new();
         // The stand-in gives no grant: nothing reads, and no panel is taken.
         host.gives_grant = false;
-        state.start(&mut host);
+        state.in_front(&mut host);
         assert!(host.panel.is_none());
         assert!(state.message.contains("read grant"), "{}", state.message);
     }
@@ -1405,7 +1454,8 @@ mod tests {
 
     #[test]
     fn the_revision_of_a_change_is_read_without_a_list() {
-        let (mut state, mut host) = opened_on_tab();
+        let (mut state, mut host) = opened();
+        opened_on_tab(&mut state, &mut host);
         state.run(&mut host, "CIVPT_EDIT 3 x=5000");
         host.lists = 0;
         let loads = state.loads;
@@ -1456,11 +1506,11 @@ mod tests {
     }
 
     /// The editor started on the drawing of tab 1.
-    fn opened_on_tab() -> (State, FakeHost) {
-        let (mut state, mut host) = opened();
-        // A selection digest of the drawing tells the editor its tab.
-        state.selection_changed(&mut host, 1, 0, 0);
-        (state, host)
+    fn opened_on_tab(state: &mut State, host: &mut FakeHost) {
+        // A command ran in the drawing: it is the drawing in front.
+        let mut held = HashMap::new();
+        state.swap(1, &mut held);
+        state.in_front(host);
     }
 
     /// The handles of the entity ids.
@@ -1469,10 +1519,10 @@ mod tests {
     }
 
     /// The host tells that the entities of the ids were changed and removed
-    /// in the drawing of tab 1.
+    /// in the drawing in front.
     fn changed(state: &mut State, host: &mut FakeHost, modified: &[u64], deleted: &[u64]) {
         let (modified, deleted) = (handles(modified), handles(deleted));
-        state.document_changed(host, 1, &[], &modified, &deleted, false);
+        state.document_changed(host, &[], &modified, &deleted, false);
     }
 
     #[test]
@@ -1515,7 +1565,7 @@ mod tests {
     #[test]
     fn an_activated_point_opens_the_editor_on_it_and_writes_nothing() {
         let (mut state, mut host) = opened();
-        state.entity_activated(&mut host, 1, Handle::from(5), "cogo_point");
+        state.entity_activated(&mut host, Handle::from(5), "cogo_point");
         assert!(host.visible, "the editor opened");
         assert_eq!(state.selected.as_ref().map(|(_, number)| *number), Some(5));
         assert!(state.message.contains("Point 5 selected"), "{}", state.message);
@@ -1526,7 +1576,7 @@ mod tests {
     #[test]
     fn an_activated_entity_of_another_kind_changes_nothing() {
         let (mut state, mut host) = opened();
-        state.entity_activated(&mut host, 1, Handle::from(5), "line");
+        state.entity_activated(&mut host, Handle::from(5), "line");
         assert!(!host.visible);
         assert_eq!(state.selected, None);
         assert_eq!(state.message, START_MESSAGE);
@@ -1558,7 +1608,8 @@ mod tests {
 
     #[test]
     fn a_point_changed_in_the_drawing_shows_in_the_table() {
-        let (mut state, mut host) = opened_on_tab();
+        let (mut state, mut host) = opened();
+        opened_on_tab(&mut state, &mut host);
         let loads = state.loads;
         // A point moved in the drawing, by a grip for example.
         host.points[2].east = 5000.0;
@@ -1570,7 +1621,8 @@ mod tests {
 
     #[test]
     fn a_change_to_no_point_leaves_the_table_as_it_is() {
-        let (mut state, mut host) = opened_on_tab();
+        let (mut state, mut host) = opened();
+        opened_on_tab(&mut state, &mut host);
         let loads = state.loads;
         host.others.push(0xF0);
         host.rev += 1;
@@ -1580,7 +1632,8 @@ mod tests {
 
     #[test]
     fn the_write_of_the_editor_itself_does_not_load_the_table_twice() {
-        let (mut state, mut host) = opened_on_tab();
+        let (mut state, mut host) = opened();
+        opened_on_tab(&mut state, &mut host);
         state.run(&mut host, "CIVPT_EDIT 3 x=5000");
         let loads = state.loads;
         // The host tells of the write the editor made.
@@ -1591,7 +1644,8 @@ mod tests {
 
     #[test]
     fn a_point_removed_in_the_drawing_leaves_the_table_and_the_selection() {
-        let (mut state, mut host) = opened_on_tab();
+        let (mut state, mut host) = opened();
+        opened_on_tab(&mut state, &mut host);
         state.panel_action(&mut host, "select", row("5", "cogo_point"));
         host.points.retain(|point| point.number != 5);
         host.rev += 1;
@@ -1601,24 +1655,48 @@ mod tests {
     }
 
     #[test]
-    fn another_drawing_in_front_leaves_no_point_selected() {
-        let (mut state, mut host) = opened_on_tab();
+    fn another_drawing_is_shown_when_the_host_says_it_is_in_front() {
+        let (mut state, mut host) = opened();
+        opened_on_tab(&mut state, &mut host);
         state.panel_action(&mut host, "select", row("5", "cogo_point"));
-        // A change comes from another tab: that drawing is in front.
+        // A change in another drawing changes nothing the panel shows: the
+        // selected point and the table are the drawing in front's.
+        let loads = state.loads;
         let touched = handles(&[0xF0]);
         host.others.push(0xF0);
-        state.document_changed(&mut host, 2, &[], &touched, &[], false);
+        state.document_changed(&mut host, &[], &touched, &[], false);
+        assert_eq!(state.loads, loads, "a change in another drawing loads no table");
+        assert_eq!(state.selected.as_ref().map(|(_, number)| *number), Some(5));
+        // The host says another drawing is in front: the panel is
+        // registered for its grant and shows its (empty) status; what is
+        // held of the drawing before is put away, not forgotten.
+        let mut held = HashMap::new();
+        assert!(state.swap(2, &mut held), "another drawing is in front");
+        state.in_front(&mut host);
+        assert_eq!(state.selected, None, "nothing is held of the new drawing");
+        assert!(held.contains_key(&1), "the drawing before is put away");
+        assert_eq!(host.panel_text, START_MESSAGE);
+        // The host says the first drawing is in front again: the panel shows
+        // it with its selected point, and its table is loaded again only
+        // when the drawing moved on.
+        let loads = state.loads;
+        assert!(state.swap(1, &mut held));
+        state.in_front(&mut host);
+        assert_eq!(state.selected.as_ref().map(|(_, number)| *number), Some(5));
+        assert!(host.panel_text.contains("Point 5 selected"), "{}", host.panel_text);
+        assert_eq!(state.loads, loads, "the drawing did not move on");
+        host.rev += 1;
+        state.in_front(&mut host);
+        assert_eq!(state.loads, loads + 1, "the drawing moved on: the table is loaded again");
+        // A document opens in its tab: the new document has nothing of the
+        // document before.
+        state.document_opened(&mut host);
         assert_eq!(state.selected, None);
-        assert_eq!(state.tab, Some(2));
-        // A drawing is opened: nothing of the one before is held.
+        // The drawing in front is closed: the editor holds nothing of it.
         state.panel_action(&mut host, "select", row("5", "cogo_point"));
-        state.document_opened(&mut host, 3);
+        state.tab_closed(&mut host);
         assert_eq!(state.selected, None);
-        assert_eq!(state.tab, Some(3));
-        // The drawing the editor works on is closed.
-        state.panel_action(&mut host, "select", row("5", "cogo_point"));
-        state.tab_closed(&mut host, 3);
-        assert_eq!(state.selected, None);
+        assert_eq!(state.front(), None);
         assert!(host.panel.is_some(), "the panel is registered again");
     }
 }
