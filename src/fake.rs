@@ -8,16 +8,21 @@ use crate::ops::Point;
 use crate::bus::Values;
 use ocs_plugin_api::dialog::{DialogControl, DialogValue, PanelDef};
 use ocs_plugin_api::host::{Handle, InteractiveCommand};
+use ocs_plugin_api::ops as contract_ops;
 use ocs_plugin_api::ops::{
-    OpItemOutcome, OpItemResult, OpRequest, OpResponse, OP_CREATE, OP_DELETE, OP_GET, OP_LIST,
-    OP_RESOLVE, OP_UPDATE,
+    OpItemOutcome, OpItemResult, OpRequest, OpResponse, ReadGrant, OP_CREATE, OP_DELETE, OP_GET,
+    OP_LIST, OP_RESOLVE, OP_UPDATE,
 };
 use serde_json::{Value, json};
 
 pub struct FakeHost {
     pub points: Vec<Point>,
-    /// The grant the stand-in gave.
+    /// The last grant the stand-in gave.
     pub grant: Option<String>,
+    /// The ids of every grant the stand-in still holds (one drawing for all).
+    pub grants: Vec<String>,
+    /// How many grants the stand-in gave: each has an id of its own.
+    pub grants_given: usize,
     /// Whether a request for a grant is answered with one.
     pub gives_grant: bool,
     /// Whether the drawing moves on between the read of a point and a write.
@@ -50,6 +55,8 @@ impl FakeHost {
         Self {
             points: Vec::new(),
             grant: None,
+            grants: Vec::new(),
+            grants_given: 0,
             gives_grant: true,
             moves_before_write: false,
             panel: None,
@@ -94,6 +101,13 @@ impl FakeHost {
         let mut host = Self::start();
         host.points = (1..=count).map(Self::point).collect();
         host
+    }
+
+    /// Whether every item of a read names the grant the stand-in holds.
+    fn names_grant(&self, items: &[Value]) -> bool {
+        items.iter().all(|item| {
+            self.grants.iter().any(|grant| item["grant_id"] == *grant)
+        })
     }
 
     fn refused(code: &str, message: &str) -> OpItemOutcome {
@@ -195,24 +209,26 @@ impl Bus for FakeHost {
         let outcomes: Vec<OpItemOutcome> = match request.op_id.as_str() {
             ocs_plugin_api::ops::OP_READ_GRANT => {
                 // As the host does: a grant the stand-in holds from now on, or
-                // a refusal when it gives none.
+                // a refusal when it gives none. Each grant has an id of its own.
                 if !self.gives_grant {
                     vec![Self::refused("ReadBudgetExhausted", "the plugin gets no grant here")]
                 } else {
-                    self.grant = Some("G1".to_owned());
+                    self.grants_given += 1;
+                    let grant_id = format!("G{}", self.grants_given);
+                    self.grant = Some(grant_id.clone());
+                    self.grants.push(grant_id.clone());
                     vec![OpItemOutcome::Applied {
                         summary_json: json!({
-                            "grant_id": "G1", "row_cap": 200_000, "byte_cap": 8_388_608,
+                            "grant_id": grant_id, "row_cap": 200_000, "byte_cap": 8_388_608,
                             "expires_at_ms": u64::MAX,
                         })
                         .to_string(),
                     }]
                 }
             }
-            OP_LIST if args.iter().any(|item| item["grant_id"] != "G1") => {
-                vec![Self::refused("NoReadGrant", "the read names no grant the host holds")]
-            }
-            OP_GET if args.iter().any(|item| item["grant_id"] != "G1") => {
+            // A read names the grant the stand-in holds for the plugin, or
+            // none it holds, is refused as the host refuses it.
+            ocs_plugin_api::ops::OP_LIST | ocs_plugin_api::ops::OP_GET if !self.names_grant(&args) => {
                 vec![Self::refused("NoReadGrant", "the read names no grant the host holds")]
             }
             OP_LIST => vec![self.list(&args[0])],
@@ -390,6 +406,23 @@ impl Bus for FakeHost {
     /// Take the panel when its host-paged table names the grant the stand-in
     /// gave. A new definition registers again and fills the table with the
     /// first page of the points as they are now.
+    /// The grant the stand-in gives, as the contract reads one from the
+    /// answer of `entity.read_grant@1`.
+    fn acquire_grant(&mut self) -> Result<ReadGrant, String> {
+        let request = ReadGrant::request(0, 200_000, 8_388_608, 3_600_000).expect("a grant request");
+        let answer = self.invoke(&request)?;
+        ReadGrant::from_answer(&answer).map_err(|refusal| refusal.text())
+    }
+
+    /// The contract's handling of the grant over the stand-in's operations.
+    fn read_with_grant(
+        &mut self,
+        grant: &mut Option<ReadGrant>,
+        request: &OpRequest,
+    ) -> Result<OpResponse, String> {
+        contract_ops::read_with_grant(|request| self.invoke(request), grant, request)
+    }
+
     fn register_panel(&mut self, panel: PanelDef) -> bool {
         let tables: Vec<&DialogControl> = panel
             .controls
@@ -402,7 +435,7 @@ impl Bus for FakeHost {
         let DialogControl::HostPagedTable { grant_id, .. } = tables[0] else {
             unreachable!()
         };
-        if grant_id.as_deref() != self.grant.as_deref() {
+        if !grant_id.as_deref().is_some_and(|grant| self.grants.iter().any(|held| held == grant)) {
             return false;
         }
         if self.panel.as_ref() == Some(&panel) {

@@ -14,7 +14,7 @@ bash civpt-sample/stage.sh <stage directory>
 
 `stage.sh` builds the plugin and puts a package folder `civpt.sample` into the stage directory. The host loads it when it starts with `OCS_PLUGINS_DIR=<stage directory>`.
 
-The checkout must hold the host API the plugin declares (see `api_version` in `plugin.toml`): API v56 of the host branch `plugin/civpt-simplification` (upstream request [#4657](https://github.com/HakanSeven12/OpenCADStudio/pull/4657)), which the plugin needs for the request path a notification carries.
+The checkout must hold the host API the plugin declares (see `api_version` in `plugin.toml`): API v57 of the host branch `plugin/civpt-simplification` (upstream request [#4657](https://github.com/HakanSeven12/OpenCADStudio/pull/4657)), which the plugin needs for the request path a notification carries and for the grant handling of reads.
 
 ## Tests
 

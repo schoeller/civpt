@@ -38,6 +38,24 @@ drawing that comes in front. The editor now takes the drawing in front only
 from this announcement and from the tab a call of the host names; what happens
 in another drawing no longer makes it the drawing in front.
 
+## Phase 2: the read grant is handled by the contract
+
+**Decision.** The contract handles the read grant: `ops::ReadGrant` is the
+grant a plugin holds (the answer of `entity.read_grant@1`), and
+`ops::read_with_grant` runs a read under it, acquiring a grant when the plugin
+holds none and running a read again once under a freshly acquired grant when
+the host refuses the one it named. `HostApi` offers both as default methods,
+`acquire_read_grant` and `read_with_grant`, built on `op_invoke`. The refusal
+codes of a grant and the naming of the grant on every item of a read are the
+contract's, so no plugin parses its items' JSON to add an argument, and none
+matches the codes. One refusal type, `ops::OpRefusal`, is read from an item or
+an answer (`OpItemOutcome::refusal`, `OpResponse::first_refusal`); the plugin
+no longer builds refusals from an outcome in two places.
+
+**Deliberately not done.** A stricter form, where the host attributes reads to
+the plugin's channel and `grant_id` leaves the wire, changes the protocol for
+every host; it is collected as an upstream proposal.
+
 ## Layout
 
 **Decision.** The plugin stays at `plugins/civpt-sample` inside the host

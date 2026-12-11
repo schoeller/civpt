@@ -10,7 +10,7 @@ use ocs_plugin_api::dialog::{
     DialogControl, DialogValue, HostTableColumn, PanelDef, PanelStyle,
 };
 use ocs_plugin_api::host::Handle;
-use ocs_plugin_api::ops::{OpItemOutcome, OpRequest, OpResponse};
+use ocs_plugin_api::ops::{OpItemOutcome, OpRequest, OpResponse, ReadGrant};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -30,7 +30,7 @@ const SHOW_COORDINATES: bool = true;
 /// grant, its selected point, what it last said, and the revisions it knows.
 #[derive(Default)]
 pub struct Drawing {
-    grant: Option<String>,
+    grant: Option<ReadGrant>,
     selected: Option<(String, u64)>,
     message: String,
     rev: u64,
@@ -42,7 +42,7 @@ pub struct Drawing {
 pub struct State {
     /// The read grant of the drawing (API 52); every read and the panel
     /// name it.
-    grant: Option<String>,
+    grant: Option<ReadGrant>,
     /// The selected point: its handle text and its number.
     selected: Option<(String, u64)>,
     /// The last message.
@@ -224,19 +224,22 @@ impl State {
     /// the host holds for another grant (another drawing, a grant that
     /// expired) is registered again.
     fn ensure_panel(&mut self, bus: &mut dyn Bus) -> bool {
-        if let Some(grant) = self.grant.as_ref() {
-            if self.registered == Some((self.tab, grant.clone())) {
-                return true;
+        if self.grant.is_none() {
+            match bus.acquire_grant() {
+                Ok(grant) => self.grant = Some(grant),
+                Err(text) => {
+                    self.note(format!("the host gave no read grant: {text}"));
+                    self.say(bus, "The host gave no read grant. Open a drawing, then press Refresh.");
+                    return false;
+                }
             }
-        } else {
-            self.acquire_grant(bus);
         }
-        let Some(grant) = self.grant.clone() else {
-            self.say(bus, "The host gave no read grant. Open a drawing, then press Refresh.");
-            return false;
-        };
-        if bus.register_panel(self.panel(&grant)) {
-            self.registered = Some((self.tab, grant.clone()));
+        let grant = self.grant.clone().expect("a grant is held");
+        if self.registered == Some((self.tab, grant.grant_id.clone())) {
+            return true;
+        }
+        if bus.register_panel(self.panel(&grant.grant_id)) {
+            self.registered = Some((self.tab, grant.grant_id));
             // The registration loads the table: it shows the drawing's
             // revision now.
             self.table_rev = self.drawing_revision(bus).unwrap_or(self.table_rev);
@@ -274,62 +277,14 @@ impl State {
         bus.invoke(request)
     }
 
-    /// Send a read: it names the read grant. Without a grant one is acquired
-    /// first; a refused grant is replaced and the read sent once more.
-    fn read(&mut self, bus: &mut dyn Bus, mut request: OpRequest) -> Result<OpResponse, String> {
-        for _ in 0..2 {
-            if self.grant.is_none() {
-                self.acquire_grant(bus);
-            }
-            let Some(grant) = self.grant.clone() else {
-                break;
-            };
-            ops::name_grant(&mut request, &grant);
-            let answer = self.send(bus, &request)?;
-            if !ops::grant_refused(&answer) {
-                return Ok(answer);
-            }
-            self.grant = None;
+    /// Send a read. It names the drawing's read grant; the host's handling of
+    /// the grant (acquiring one, renewing one it refused) is the contract's.
+    fn read(&mut self, bus: &mut dyn Bus, request: OpRequest) -> Result<OpResponse, String> {
+        let answer = bus.read_with_grant(&mut self.grant, &request);
+        if let Err(text) = &answer {
+            self.note(format!("the read did not run: {text}"));
         }
-        Err("the host gave no read grant".to_owned())
-    }
-
-    /// Ask the host for the read grant of the drawing.
-    fn acquire_grant(&mut self, bus: &mut dyn Bus) {
-        let Ok(request) = ops::read_grant(self.next_id()) else {
-            return;
-        };
-        match self.send(bus, &request) {
-            Ok(answer) => match ops::read_grant_id(&answer) {
-                Ok(grant) => self.grant = Some(grant),
-                Err(refusal) => {
-                    self.note(format!("the host refused the read grant: {}", refusal.text()));
-                }
-            },
-            Err(text) => self.note(format!("the host did not run the read grant: {text}")),
-        }
-    }
-
-    /// The first refusal of an answer whose items did not all apply.
-    fn first_refusal(answer: &OpResponse) -> Option<Refusal> {
-        for result in &answer.results {
-            if let OpItemOutcome::Rejected {
-                code,
-                message,
-                field_errors,
-            } = &result.outcome
-            {
-                return Some(Refusal {
-                    code: code.clone(),
-                    message: message.clone(),
-                    fields: field_errors
-                        .iter()
-                        .map(|error| (error.path.clone(), error.message.clone()))
-                        .collect(),
-                });
-            }
-        }
-        None
+        answer
     }
 
     /// One page of the points: its points, the total and the cursor of the
@@ -344,7 +299,7 @@ impl State {
         }
         let get = ops::get_points(self.next_id(), &handles, None)?;
         let read = self.read(bus, get)?;
-        if let Some(refusal) = Self::first_refusal(&read) {
+        if let Some(refusal) = &read.first_refusal() {
             return Err(refusal.text());
         }
         let (points, rev) = ops::read_points(&read, &handles).map_err(|refusal| refusal.text())?;
@@ -356,7 +311,7 @@ impl State {
     fn point(&mut self, bus: &mut dyn Bus, handle: &str) -> Result<Point, String> {
         let request = ops::get_points(self.next_id(), std::slice::from_ref(&handle.to_owned()), None)?;
         let answer = self.read(bus, request)?;
-        if let Some(refusal) = Self::first_refusal(&answer) {
+        if let Some(refusal) = &answer.first_refusal() {
             self.note(format!("the host refused to read the point {handle}: {}", refusal.code));
             return Err(refusal.text());
         }
@@ -564,7 +519,7 @@ impl State {
     /// answer names.
     fn write(&mut self, bus: &mut dyn Bus, request: &OpRequest, handle: &str) -> Result<Point, String> {
         let answer = self.send(bus, request)?;
-        if let Some(refusal) = Self::first_refusal(&answer) {
+        if let Some(refusal) = &answer.first_refusal() {
             return Err(refusal_text(&refusal));
         }
         self.rev = summary_revision(&answer).unwrap_or(self.rev);
@@ -599,7 +554,7 @@ impl State {
             Ok(answer) => answer,
             Err(text) => return self.say(bus, &text),
         };
-        if let Some(refusal) = Self::first_refusal(&answer) {
+        if let Some(refusal) = &answer.first_refusal() {
             return self.refused(bus, &refusal);
         }
         let handle = created_handle(&answer);
@@ -678,7 +633,7 @@ impl State {
                 Ok(answer) => answer,
                 Err(text) => return self.say(bus, &text),
             };
-            if let Some(refusal) = Self::first_refusal(&answer) {
+            if let Some(refusal) = &answer.first_refusal() {
                 return self.say(bus, &refusal.text());
             }
             let points = match ops::read_points(&answer, part).map_err(|refusal| refusal.text()) {
@@ -701,7 +656,7 @@ impl State {
             Ok(answer) => answer,
             Err(text) => return self.say(bus, &text),
         };
-        if let Some(refusal) = Self::first_refusal(&answer) {
+        if let Some(refusal) = &answer.first_refusal() {
             if refusal.code == "HasDependents" {
                 return self.say(
                     bus,
@@ -1466,6 +1421,28 @@ mod tests {
         assert_eq!(state.loads, loads + 1);
         assert_eq!(host.lists, 0, "the revision comes from a resolve, which lists nothing");
         assert_eq!(host.displayed[2].east, 6000.0);
+    }
+
+    #[test]
+    fn a_read_whose_grant_the_host_refuses_runs_again_under_a_new_grant() {
+        let (mut state, mut host) = opened();
+        assert_eq!(host.grant.as_deref(), Some("G1"));
+        assert_eq!(host.grants_given, 1);
+        // The host replaced the grant it holds for the plugin; a read naming
+        // the old one is refused.
+        host.grants.clear();
+        host.grants_given = 9;
+        state.run(&mut host, "CIVPT_EDIT 3 desc=UnderANewGrant");
+        assert_eq!(host.points[2].description.as_deref(), Some("UnderANewGrant"));
+        assert_eq!(host.grant.as_deref(), Some("G10"), "the read ran under a grant acquired afresh");
+        assert_eq!(host.grants_given, 10, "one grant was acquired for it");
+        assert!(state.message.contains("Point 3 changed"), "{}", state.message);
+        // The table names the grant the editor holds now.
+        let panel = host.panel.clone().expect("the host holds the panel");
+        let DialogControl::HostPagedTable { grant_id, .. } = table_of(&panel) else {
+            unreachable!("one table was found")
+        };
+        assert_eq!(grant_id.as_deref(), Some("G10"));
     }
 
     #[test]

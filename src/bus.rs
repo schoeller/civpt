@@ -8,7 +8,7 @@
 
 use ocs_plugin_api::dialog::{DialogValue, PanelDef};
 use ocs_plugin_api::host::{Handle, HostApi, InteractiveCommand};
-use ocs_plugin_api::ops::{OpRequest, OpResponse};
+use ocs_plugin_api::ops::{OpRequest, OpResponse, ReadGrant};
 use std::collections::HashMap;
 
 /// Values of panel controls, keyed by control id.
@@ -17,6 +17,16 @@ pub type Values = HashMap<String, DialogValue>;
 pub trait Bus {
     /// Run one operation. `Err` means the host did not run the frame.
     fn invoke(&mut self, request: &OpRequest) -> Result<OpResponse, String>;
+    /// Acquire the read grant of the drawing (`ReadGrant`): what its reads
+    /// name and what its table's pages are charged to.
+    fn acquire_grant(&mut self) -> Result<ReadGrant, String>;
+    /// Run a read under the drawing's read grant; the contract acquires the
+    /// grant when `grant` is `None` and renews one the host refused.
+    fn read_with_grant(
+        &mut self,
+        grant: &mut Option<ReadGrant>,
+        request: &OpRequest,
+    ) -> Result<OpResponse, String>;
     /// Register the panel of the plugin. Registering a panel the host does
     /// not hold yet, or one that differs from the stored one, loads its
     /// table's first page.
@@ -37,6 +47,16 @@ pub struct HostBus<'a>(pub &'a mut dyn HostApi);
 impl Bus for HostBus<'_> {
     fn invoke(&mut self, request: &OpRequest) -> Result<OpResponse, String> {
         self.0.op_invoke(request)
+    }
+    fn acquire_grant(&mut self) -> Result<ReadGrant, String> {
+        self.0.acquire_read_grant()
+    }
+    fn read_with_grant(
+        &mut self,
+        grant: &mut Option<ReadGrant>,
+        request: &OpRequest,
+    ) -> Result<OpResponse, String> {
+        self.0.read_with_grant(grant, request)
     }
     fn register_panel(&mut self, panel: PanelDef) -> bool {
         self.0.register_panel(panel)

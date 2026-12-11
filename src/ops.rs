@@ -1,11 +1,15 @@
 //! The operations the editor sends, as the guide shows them: the item
-//! arguments as JSON text and the answers read back.
+//! arguments as JSON text and the answers read back. The read grant and the
+//! refusals are the contract's (`ReadGrant`, `OpRefusal`).
 
 use ocs_plugin_api::host::Handle;
 use ocs_plugin_api::ops::{
-    OpApply, OpItem, OpItemOutcome, OpRequest, OpResponse, OpUndo, OpUndoMode, OP_CREATE, OP_DELETE, OP_GET,
-    OP_LIST, OP_RESOLVE, OP_UPDATE,
+    OpApply, OpItem, OpItemOutcome, OpRequest, OpResponse, OpRefusal, OpUndo, OpUndoMode, OP_CREATE,
+    OP_DELETE, OP_GET, OP_LIST, OP_RESOLVE, OP_UPDATE,
 };
+
+/// A refused item, as the contract reads it from an answer.
+pub type Refusal = OpRefusal;
 use serde_json::{Value, json};
 
 /// Most handles one resolve item carries (the host's cap).
@@ -23,51 +27,6 @@ pub fn point_json(point: &Point) -> Value {
     })
 }
 
-/// `entity.read_grant@1`: the budget every read of points must name.
-/// The sizes asked for are: 200,000 rows, 8 MiB of answers, one hour.
-pub fn read_grant(id: u64) -> Result<OpRequest, String> {
-    request(
-        id,
-        ocs_plugin_api::ops::OP_READ_GRANT,
-        vec![json!({
-            "requested_rows": 200_000,
-            "requested_bytes": 8_388_608,
-            "window_ms": 3_600_000,
-        })],
-    )
-}
-
-/// The id of the grant the host answered.
-pub fn read_grant_id(answer: &OpResponse) -> Result<String, Refusal> {
-    let summary = applied(answer)?;
-    summary
-        .get("grant_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| bad("grant_id"))
-}
-
-/// Name the grant on every item of a read. A refused grant is re-acquired.
-pub fn name_grant(request: &mut OpRequest, grant: &str) {
-    for item in &mut request.items {
-        if let Ok(Value::Object(mut args)) = serde_json::from_str::<Value>(&item.args_json) {
-            args.insert("grant_id".to_owned(), json!(grant));
-            item.args_json = Value::Object(args).to_string();
-        }
-    }
-}
-
-/// Whether an answer refused the grant a read named.
-pub fn grant_refused(answer: &OpResponse) -> bool {
-    answer.results.iter().any(|result| {
-        matches!(
-            &result.outcome,
-            OpItemOutcome::Rejected { code, .. }
-                if matches!(code.as_str(), "NoReadGrant" | "UnknownGrant" | "GrantExpired")
-        )
-    })
-}
-
 /// The paths of a COGO point the editor reads.
 pub const PATHS: [&str; 3] = ["/civil/number", "/civil/position", "/civil/description"];
 
@@ -81,25 +40,6 @@ pub struct Point {
     pub north: f64,
     pub elevation: Option<f64>,
     pub description: Option<String>,
-}
-
-/// A refused item: the host's code and message, and the field errors.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Refusal {
-    pub code: String,
-    pub message: String,
-    pub fields: Vec<(String, String)>,
-}
-
-impl Refusal {
-    /// A short text for the panel.
-    pub fn text(&self) -> String {
-        let mut text = format!("{}: {}", self.code, self.message);
-        for (path, message) in self.fields.iter().take(3) {
-            text.push_str(&format!(" [{path}: {message}]"));
-        }
-        text
-    }
 }
 
 fn request(id: u64, op: &str, items: Vec<Value>) -> Result<OpRequest, String> {
@@ -243,30 +183,18 @@ fn text(values: &Value, path: &str) -> Option<String> {
     }
 }
 
+/// A refusal of the editor's own making: the host's answer lacks something
+/// the editor reads in it.
 fn bad(what: &str) -> Refusal {
-    Refusal {
-        code: "BadAnswer".to_owned(),
-        message: format!("the host's answer has no {what}"),
-        fields: Vec::new(),
-    }
+    Refusal::new("BadAnswer", format!("the host's answer has no {what}"))
 }
 
 /// The summary of an answer whose one item applied, or the refusal.
 pub fn applied(answer: &OpResponse) -> Result<Value, Refusal> {
     match answer.results.first().map(|result| &result.outcome) {
         Some(OpItemOutcome::Applied { summary_json }) => parse(summary_json),
-        Some(OpItemOutcome::Rejected {
-            code,
-            message,
-            field_errors,
-        }) => Err(Refusal {
-            code: code.clone(),
-            message: message.clone(),
-            fields: field_errors
-                .iter()
-                .map(|error| (error.path.clone(), error.message.clone()))
-                .collect(),
-        }),
+        // The answer refuses its one item: that refusal is the answer.
+        Some(_) => Err(answer.first_refusal().unwrap_or_else(|| bad("verdict"))),
         None => Err(bad("item")),
     }
 }
