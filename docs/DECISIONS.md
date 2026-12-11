@@ -56,6 +56,22 @@ no longer builds refusals from an outcome in two places.
 the plugin's channel and `grant_id` leaves the wire, changes the protocol for
 every host; it is collected as an upstream proposal.
 
+## Phase 3: the panel registers once; the table is refreshed explicitly
+
+**Decision.** The contract gained an explicit table refresh (`HostApi::refresh_table` with
+the request `RefreshPanelTable`, API v65): the host loads the first page of every
+host-paged table of the panel again, as it did at the registration, and nothing else of the
+panel changes. Before, the editor re-registered the whole panel to make the host reload the
+table: the status text was kept out of the definition and a count of loads was inside it so
+that the new definition differed from the old. The editor now registers the panel once per
+drawing (again only when the drawing's grant changes), writes its status as the value of a
+plain label, and asks for the table to be refreshed after a change. Reloading by
+re-registration no longer exists, and neither does the load counter.
+
+**Deliberately not done.** The host serves the pages of a host-paged table, so it could
+load them again itself when the drawing changed; that is collected as an upstream
+proposal instead of being built here.
+
 ## Layout
 
 **Decision.** The plugin stays at `plugins/civpt-sample` inside the host

@@ -31,6 +31,9 @@ pub struct FakeHost {
     pub panel: Option<PanelDef>,
     /// The rows the table shows.
     pub displayed: Vec<Point>,
+    /// How many times the table was loaded: by taking the panel's registration
+    /// (once for a definition) and by each refresh.
+    pub loads: usize,
     /// The text of the panel's status label last written.
     pub panel_text: String,
     pub rev: u64,
@@ -61,6 +64,7 @@ impl FakeHost {
             moves_before_write: false,
             panel: None,
             displayed: Vec::new(),
+            loads: 0,
             panel_text: String::new(),
             rev: 0,
             groups: Vec::new(),
@@ -401,6 +405,17 @@ impl Bus for FakeHost {
                     .any(|outcome| matches!(outcome, OpItemOutcome::Applied { .. })),
         );
         Ok(Self::answer(request, outcomes))
+    }
+
+    /// Load the table's first page again, as the host does for a panel that
+    /// it holds; a panel it does not hold is not served.
+    fn refresh_table(&mut self, panel_id: &str) -> bool {
+        if self.panel.is_none() || panel_id != crate::editor::PANEL_ID {
+            return false;
+        }
+        self.displayed = self.points.iter().take(200).cloned().collect();
+        self.loads += 1;
+        true
     }
 
     /// Take the panel when its host-paged table names the grant the stand-in

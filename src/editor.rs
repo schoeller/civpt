@@ -49,9 +49,6 @@ pub struct State {
     message: String,
     /// The revision a write expects; it is read before each write.
     rev: u64,
-    /// How often the table was loaded; a panel with another count is
-    /// registered again, which loads the table's first page.
-    loads: u64,
     /// The drawing and the grant the host holds the panel for: a drawing's
     /// grant serves its pages, so a panel registered for one drawing is not
     /// registered for the next one in front.
@@ -100,7 +97,6 @@ impl State {
         json!({
             "message": self.message,
             "selected": self.selected,
-            "loaded": self.loads,
             "tab": self.tab,
             "notes": self.notes,
             "drawing selection": bus.selection(),
@@ -207,7 +203,7 @@ impl State {
         PanelDef::new(PANEL_ID, "COGO Points")
             .with_style(PanelStyle::Form)
             .with_width(640.0)
-            .with_control(label("status", &format!("{} · table loaded {} times", self.message, self.loads)))
+            .with_control(label("status", ""))
             .with_control(button("refresh", "Refresh", "CIVPT_REFRESH"))
             .with_control(button("new", "New point", "CIVPT_NEW"))
             .with_control(button("edit", "Edit point", "CIVPT_EDIT"))
@@ -250,12 +246,13 @@ impl State {
         }
     }
 
-    /// Load the table's first page again with the panel registered anew.
-    /// The table then shows the revision of the editor's last read.
+    /// Load the table's first page again; it then shows the revision of the
+    /// editor's last read. The panel stays registered as it is: the host
+    /// serves the table, so the host loads it again when asked.
     fn reload(&mut self, bus: &mut dyn Bus) {
-        self.loads += 1;
-        self.registered = None;
-        self.ensure_panel(bus);
+        if self.ensure_panel(bus) {
+            bus.refresh_table(PANEL_ID);
+        }
         self.table_rev = self.rev;
     }
 
@@ -1413,12 +1410,12 @@ mod tests {
         opened_on_tab(&mut state, &mut host);
         state.run(&mut host, "CIVPT_EDIT 3 x=5000");
         host.lists = 0;
-        let loads = state.loads;
+        let loads = host.loads;
         // Another change touches a point: the drawing may have moved on.
         host.points[2].east = 6000.0;
         host.rev += 1;
         changed(&mut state, &mut host, &[3], &[]);
-        assert_eq!(state.loads, loads + 1);
+        assert_eq!(host.loads, loads + 1);
         assert_eq!(host.lists, 0, "the revision comes from a resolve, which lists nothing");
         assert_eq!(host.displayed[2].east, 6000.0);
     }
@@ -1587,24 +1584,24 @@ mod tests {
     fn a_point_changed_in_the_drawing_shows_in_the_table() {
         let (mut state, mut host) = opened();
         opened_on_tab(&mut state, &mut host);
-        let loads = state.loads;
+        let loads = host.loads;
         // A point moved in the drawing, by a grip for example.
         host.points[2].east = 5000.0;
         host.rev += 1;
         changed(&mut state, &mut host, &[3], &[]);
         assert_eq!(host.displayed[2].east, 5000.0);
-        assert_eq!(state.loads, loads + 1);
+        assert_eq!(host.loads, loads + 1);
     }
 
     #[test]
     fn a_change_to_no_point_leaves_the_table_as_it_is() {
         let (mut state, mut host) = opened();
         opened_on_tab(&mut state, &mut host);
-        let loads = state.loads;
+        let loads = host.loads;
         host.others.push(0xF0);
         host.rev += 1;
         changed(&mut state, &mut host, &[0xF0], &[]);
-        assert_eq!(state.loads, loads);
+        assert_eq!(host.loads, loads);
     }
 
     #[test]
@@ -1612,10 +1609,10 @@ mod tests {
         let (mut state, mut host) = opened();
         opened_on_tab(&mut state, &mut host);
         state.run(&mut host, "CIVPT_EDIT 3 x=5000");
-        let loads = state.loads;
+        let loads = host.loads;
         // The host tells of the write the editor made.
         changed(&mut state, &mut host, &[3], &[]);
-        assert_eq!(state.loads, loads, "the table shows the revision of the write already");
+        assert_eq!(host.loads, loads, "the table shows the revision of the write already");
         assert_eq!(host.displayed[2].east, 5000.0);
     }
 
@@ -1638,11 +1635,11 @@ mod tests {
         state.panel_action(&mut host, "select", row("5", "cogo_point"));
         // A change in another drawing changes nothing the panel shows: the
         // selected point and the table are the drawing in front's.
-        let loads = state.loads;
+        let loads = host.loads;
         let touched = handles(&[0xF0]);
         host.others.push(0xF0);
         state.document_changed(&mut host, &[], &touched, &[], false);
-        assert_eq!(state.loads, loads, "a change in another drawing loads no table");
+        assert_eq!(host.loads, loads, "a change in another drawing loads no table");
         assert_eq!(state.selected.as_ref().map(|(_, number)| *number), Some(5));
         // The host says another drawing is in front: the panel is
         // registered for its grant and shows its (empty) status; what is
@@ -1656,15 +1653,15 @@ mod tests {
         // The host says the first drawing is in front again: the panel shows
         // it with its selected point, and its table is loaded again only
         // when the drawing moved on.
-        let loads = state.loads;
+        let loads = host.loads;
         assert!(state.swap(1, &mut held));
         state.in_front(&mut host);
         assert_eq!(state.selected.as_ref().map(|(_, number)| *number), Some(5));
         assert!(host.panel_text.contains("Point 5 selected"), "{}", host.panel_text);
-        assert_eq!(state.loads, loads, "the drawing did not move on");
+        assert_eq!(host.loads, loads, "the drawing did not move on");
         host.rev += 1;
         state.in_front(&mut host);
-        assert_eq!(state.loads, loads + 1, "the drawing moved on: the table is loaded again");
+        assert_eq!(host.loads, loads + 1, "the drawing moved on: the table is loaded again");
         // A document opens in its tab: the new document has nothing of the
         // document before.
         state.document_opened(&mut host);

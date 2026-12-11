@@ -31,6 +31,8 @@ pub trait Bus {
     /// not hold yet, or one that differs from the stored one, loads its
     /// table's first page.
     fn register_panel(&mut self, panel: PanelDef) -> bool;
+    /// Load the first page of a registered panel's host-paged tables again.
+    fn refresh_table(&mut self, panel_id: &str) -> bool;
     /// Change the values of a registered panel's controls.
     fn update_panel(&mut self, panel_id: &str, values: Values) -> bool;
     /// Show or hide a panel (`None` toggles it).
@@ -63,6 +65,9 @@ impl Bus for HostBus<'_> {
     }
     fn update_panel(&mut self, panel_id: &str, values: Values) -> bool {
         self.0.update_panel(panel_id, values)
+    }
+    fn refresh_table(&mut self, panel_id: &str) -> bool {
+        self.0.refresh_table(panel_id)
     }
     fn toggle_panel(&mut self, panel_id: &str, show: Option<bool>) -> bool {
         self.0.toggle_panel(panel_id, show)
