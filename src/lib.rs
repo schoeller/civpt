@@ -175,6 +175,20 @@ impl BuiltinPlugin for PointEditor {
         self.notified(host, notification);
     }
 
+    /// A command runs with the typed answers of its dialog beside it: the
+    /// editor reads them as they are (see `State::run_values`).
+    fn run(
+        &self,
+        host: &mut dyn HostApi,
+        command: &str,
+        values: &std::collections::HashMap<String, DialogValue>,
+    ) -> bool {
+        let tab = host.tab_id();
+        let mut bus = HostBus(host);
+        let mut state = self.drawing(tab);
+        state.run_values(&mut bus, command, values)
+    }
+
     /// A command runs in the drawing the host makes the call for: the
     /// drawing in front.
     fn dispatch(&self, host: &mut dyn HostApi, cmd: &str) -> bool {

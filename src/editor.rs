@@ -395,8 +395,65 @@ impl State {
             "CIVPT_EDIT" => self.edit_command(bus, args),
             "CIVPT_DELETE" => self.delete_command(bus, args),
             "CIVPT_DELETE_MULTI" => self.delete_many_command(bus),
-            // What a dialog answers when its values cannot be used.
-            "CIVPT_SAY" => self.say(bus, &args.join(" ")),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Run a command with the typed answers of its dialog beside it (the
+    /// `Run` step of one of the editor's commands): the commands a dialog
+    /// answers. The values are read as they are; a value that cannot be used
+    /// is refused here, where the reason is shown.
+    pub fn run_values(
+        &mut self,
+        bus: &mut dyn Bus,
+        command: &str,
+        values: &HashMap<String, DialogValue>,
+    ) -> bool {
+        match command.to_ascii_uppercase().as_str() {
+            "CIVPT_NEW" => {
+                let (Some(east), Some(north)) = (field_number(values, "east"), field_number(values, "north")) else {
+                    self.say(bus, "A point needs an easting and a northing.");
+                    return true;
+                };
+                let elevation = flag(values, "has_z")
+                    .then(|| field_number(values, "elevation"))
+                    .flatten();
+                self.create(bus, east, north, elevation, &text(values, "description"));
+            }
+            "CIVPT_EDIT" => {
+                let (chosen, east, north) = (
+                    field_number(values, "number"),
+                    field_number(values, "east"),
+                    field_number(values, "north"),
+                );
+                let (Some(number), Some(east), Some(north)) = (chosen, east, north) else {
+                    self.say(bus, "The number and the coordinates must be numbers.");
+                    return true;
+                };
+                if number.fract() != 0.0 || !(1.0..=MAX_NUMBER).contains(&number) {
+                    self.say(bus, &format!("The number must be a whole number from 1 to {MAX_NUMBER}."));
+                    return true;
+                }
+                let elevation = flag(values, "has_z")
+                    .then(|| field_number(values, "elevation"))
+                    .flatten();
+                let edit = Edit {
+                    number,
+                    east,
+                    north,
+                    elevation,
+                    description: text(values, "description"),
+                };
+                match self.point_of_number(bus, number as u64) {
+                    Ok(point) => self.change(bus, &point, &edit),
+                    Err(text) => self.say(bus, &text),
+                }
+            }
+            "CIVPT_DELETE_MULTI" => {
+                let numbers: Vec<String> = number_words(&text(values, "numbers"));
+                self.delete_numbers(bus, &numbers);
+            }
             _ => return false,
         }
         true
@@ -492,7 +549,13 @@ impl State {
             Ok((_, edit)) => edit,
             Err(text) => return self.say(bus, &text),
         };
-        match self.apply_edit(bus, &point, &edit) {
+        self.change(bus, &point, &edit);
+    }
+
+    /// Send the changed fields of an edit as one update, then read the point
+    /// back and show what changed.
+    fn change(&mut self, bus: &mut dyn Bus, point: &Point, edit: &Edit) {
+        match self.apply_edit(bus, point, edit) {
             Ok(point) => {
                 let number = point.number;
                 self.select(bus, &point);
@@ -540,10 +603,15 @@ impl State {
             Ok(values) => values,
             Err(text) => return self.say(bus, &text),
         };
+        self.create(bus, east, north, elevation, &description);
+    }
+
+    /// Make a point with the values; the host assigns its number.
+    fn create(&mut self, bus: &mut dyn Bus, east: f64, north: f64, elevation: Option<f64>, description: &str) {
         if !(east.is_finite() && north.is_finite() && elevation.is_none_or(f64::is_finite)) {
             return self.say(bus, "A point needs numbers as easting and northing.");
         }
-        let request = match ops::create_point(self.next_id(), east, north, elevation, Some(&description)) {
+        let request = match ops::create_point(self.next_id(), east, north, elevation, Some(description)) {
             Ok(request) => request,
             Err(text) => return self.say(bus, &text),
         };
@@ -868,6 +936,36 @@ impl State {
             Err(text) => self.say(bus, &text),
         }
     }
+}
+
+/// A number a dialog's control holds; `None` when it holds no number.
+fn field_number(values: &HashMap<String, DialogValue>, id: &str) -> Option<f64> {
+    match values.get(id) {
+        Some(DialogValue::Number(number)) if number.is_finite() => Some(*number),
+        _ => None,
+    }
+}
+
+/// A check box of a dialog: a missing value is unchecked.
+fn flag(values: &HashMap<String, DialogValue>, id: &str) -> bool {
+    matches!(values.get(id), Some(DialogValue::Bool(true)))
+}
+
+/// A text a dialog's control holds; a control without text gives an empty
+/// text.
+fn text(values: &HashMap<String, DialogValue>, id: &str) -> String {
+    match values.get(id) {
+        Some(DialogValue::Text(text)) => text.clone(),
+        _ => String::new(),
+    }
+}
+
+/// The numbers of a text of a dialog, separated by spaces or commas.
+fn number_words(text: &str) -> Vec<String> {
+    text.split([',', ' '])
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The words of a command line: a part in double quotes is one word and
@@ -1220,8 +1318,11 @@ mod tests {
             .expect("the editor started a command that shows a dialog");
         let step = command.on_dialog_response(answer);
         drop(command);
-        if let CommandStep::Dispatch(line) = &step {
-            assert!(state.run(host, line), "the command line is the editor's: {line}");
+        if let CommandStep::Run { command, values } = &step {
+            assert!(
+                state.run_values(host, command, values),
+                "the command is one of the editor's: {command}"
+            );
         }
         step
     }
@@ -1281,6 +1382,29 @@ mod tests {
         assert_eq!(host.points[205].east, 700.0);
         assert_eq!(host.points[205].elevation, None);
         assert_eq!(host.points[205].description.as_deref(), Some("Made in a dialog"));
+    }
+
+    #[test]
+    fn a_description_with_quotes_survives_its_dialog_and_a_typed_line_is_parsed_as_before() {
+        let (mut state, mut host) = opened();
+        state.run(&mut host, "CIVPT_EDIT 3");
+        answer(
+            &mut state,
+            &mut host,
+            DialogResponse::Submitted(values(
+                &[("number", 3.0), ("east", 1003.0), ("north", 2000.0)],
+                &[("description", "He said \"next\" to me")],
+                &[],
+            )),
+        );
+        assert_eq!(
+            host.points[2].description.as_deref(),
+            Some("He said \"next\" to me"),
+            "the quotes of the answer come as they were typed"
+        );
+        // A line the user types: one word in double quotes is one word.
+        state.run(&mut host, "CIVPT_EDIT 3 desc=\"Two words\"");
+        assert_eq!(host.points[2].description.as_deref(), Some("Two words"));
     }
 
     #[test]

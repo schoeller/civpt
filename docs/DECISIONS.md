@@ -72,6 +72,20 @@ re-registration no longer exists, and neither does the load counter.
 load them again itself when the drawing changed; that is collected as an upstream
 proposal instead of being built here.
 
+## Phase 4: a dialog's answers reach the editor typed
+
+**Decision.** The contract gained `CommandStep::Run { command, values }`: an
+interactive command's dialog answer ends the command with the command the plugin
+wants run and the typed answers of the dialog beside it; the host hands them to
+`BuiltinPlugin::run` (the request `Run`, API v65) and runs the command while the
+window keeps drawing, or waits for it when it cannot. Before, the dialogs built a
+command line from their answers (a number was formatted and parsed again, a
+text was put in double quotes and lost the quotes it held), and the editor read
+the line back; a value the dialog could not use went through a command of its
+own that only showed a text. Now the dialogs hand the answers over and the
+editor reads them and refuses what it cannot use, where the reason is shown; a
+line typed on the command line is read as before.
+
 ## Layout
 
 **Decision.** The plugin stays at `plugins/civpt-sample` inside the host
