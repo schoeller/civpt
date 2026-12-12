@@ -3,13 +3,13 @@
 //! its bound columns itself. The plugin holds the panel, the selected
 //! point and the commands that need more than one field.
 
-use crate::bus::{Bus, Values};
+use crate::bus::Bus;
 use crate::ops::{self, Point, Refusal};
 use crate::dialogs;
 use ocs_plugin_api::dialog::{
     DialogControl, DialogValue, HostTableColumn, PanelDef, PanelStyle,
 };
-use ocs_plugin_api::host::Handle;
+use ocs_plugin_api::host::{Handle, RowAction};
 use ocs_plugin_api::ops::{OpItemOutcome, OpRequest, OpResponse, ReadGrant};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -459,30 +459,13 @@ impl State {
         true
     }
 
-    /// A panel action of the host. A click on the key cell of a row gives
-    /// the action `select`, a double-click on it `activate`; either carries
-    /// the reference and the kind of the row's object, and a row that is a
-    /// point becomes the selected one.
-    pub fn panel_action(
-        &mut self,
-        bus: &mut dyn Bus,
-        action: &str,
-        fields: Values,
-    ) {
-        if action != "select" && action != "activate" {
-            return;
+    /// A press on a row of the table: the row becomes the selected point when
+    /// it is a point; a row of another kind is ignored with a message.
+    pub fn panel_action(&mut self, bus: &mut dyn Bus, action: RowAction) {
+        if action.kind != "cogo_point" {
+            return self.say(bus, &format!("The row is not a point (its kind is {}).", action.kind));
         }
-        let (Some(DialogValue::Text(reference)), Some(DialogValue::Text(kind))) =
-            (fields.get("ref"), fields.get("kind"))
-        else {
-            return;
-        };
-        self.note(format!("the action {action} names the row {reference}, a {kind}"));
-        if kind != "cogo_point" {
-            self.say(bus, &format!("The row is not a point (its kind is {kind})."));
-            return;
-        }
-        match self.point(bus, reference) {
+        match self.point(bus, &action.reference) {
             Ok(point) => self.select(bus, &point),
             Err(text) => self.say(bus, &text),
         }
@@ -1348,7 +1331,7 @@ mod tests {
     #[test]
     fn the_point_clicked_in_the_table_is_edited_by_its_dialog() {
         let (mut state, mut host) = opened();
-        state.panel_action(&mut host, "select", row("5", "cogo_point"));
+        state.panel_action(&mut host, row("5", "cogo_point"));
         state.run(&mut host, "CIVPT_EDIT");
         answer(
             &mut state,
@@ -1467,14 +1450,7 @@ mod tests {
         // A point on the second page is found too.
         state.run(&mut host, "CIVPT_DELETE 205");
         assert_eq!(host.points.len(), 202);
-        state.panel_action(
-            &mut host,
-            "activate",
-            Values::from([
-                ("ref".to_owned(), DialogValue::Text("5".to_owned())),
-                ("kind".to_owned(), DialogValue::Text("cogo_point".to_owned())),
-            ]),
-        );
+        state.panel_action(&mut host, row_press("activate", "5", "cogo_point"));
         assert_eq!(state.selected.as_ref().map(|(_, number)| *number), Some(5));
         state.run(&mut host, "CIVPT_DELETE");
         assert!(!host.points.iter().any(|point| point.number == 5));
@@ -1594,13 +1570,28 @@ mod tests {
         assert!(host.points.iter().any(|point| point.number == 99));
     }
 
-    /// The values a row action carries: the reference and the kind of the
-    /// row's object.
-    fn row(reference: &str, kind: &str) -> Values {
-        Values::from([
+    /// The action of a click on the row of `reference`, as the contract
+    /// reads it from the notification the host sends for the press.
+    fn row(reference: &str, kind: &str) -> RowAction {
+        row_press("select", reference, kind)
+    }
+
+    /// The action of a press on the row of `reference`: the notification of
+    /// the host for it, read through the contract.
+    fn row_press(press: &str, reference: &str, kind: &str) -> RowAction {
+        use ocs_plugin_api::host::HostNotification;
+        let fields = Values::from([
             ("ref".to_owned(), DialogValue::Text(reference.to_owned())),
             ("kind".to_owned(), DialogValue::Text(kind.to_owned())),
-        ])
+        ]);
+        HostNotification::PanelAction {
+            panel_id: PANEL_ID.to_owned(),
+            control_id: "points".to_owned(),
+            action: press.to_owned(),
+            value: Some(DialogValue::Fields(fields)),
+        }
+        .row_action(PANEL_ID)
+        .expect("the host's notification for the press is the row action")
     }
 
     /// The editor started on the drawing of tab 1.
@@ -1626,7 +1617,7 @@ mod tests {
     #[test]
     fn a_row_click_then_delete_without_a_number_deletes_that_point() {
         let (mut state, mut host) = opened();
-        state.panel_action(&mut host, "select", row("5", "cogo_point"));
+        state.panel_action(&mut host, row("5", "cogo_point"));
         assert_eq!(state.selected.as_ref().map(|(_, number)| *number), Some(5));
         state.run(&mut host, "CIVPT_DELETE");
         assert_eq!(host.points.len(), 204);
@@ -1642,7 +1633,7 @@ mod tests {
     #[test]
     fn a_delete_with_a_number_still_deletes_by_number() {
         let (mut state, mut host) = opened();
-        state.panel_action(&mut host, "select", row("5", "cogo_point"));
+        state.panel_action(&mut host, row("5", "cogo_point"));
         state.run(&mut host, "CIVPT_DELETE 7");
         assert_eq!(host.points.len(), 204);
         assert!(!host.points.iter().any(|point| point.number == 7));
@@ -1652,8 +1643,8 @@ mod tests {
     #[test]
     fn a_row_of_another_kind_does_not_change_the_remembered_point() {
         let (mut state, mut host) = opened();
-        state.panel_action(&mut host, "select", row("5", "cogo_point"));
-        state.panel_action(&mut host, "select", row("FF", "alignment"));
+        state.panel_action(&mut host, row("5", "cogo_point"));
+        state.panel_action(&mut host, row("FF", "alignment"));
         assert!(state.message.contains("not a point"), "{}", state.message);
         state.run(&mut host, "CIVPT_DELETE");
         assert_eq!(host.points.len(), 204);
@@ -1744,7 +1735,7 @@ mod tests {
     fn a_point_removed_in_the_drawing_leaves_the_table_and_the_selection() {
         let (mut state, mut host) = opened();
         opened_on_tab(&mut state, &mut host);
-        state.panel_action(&mut host, "select", row("5", "cogo_point"));
+        state.panel_action(&mut host, row("5", "cogo_point"));
         host.points.retain(|point| point.number != 5);
         host.rev += 1;
         changed(&mut state, &mut host, &[], &[5]);
@@ -1756,7 +1747,7 @@ mod tests {
     fn another_drawing_is_shown_when_the_host_says_it_is_in_front() {
         let (mut state, mut host) = opened();
         opened_on_tab(&mut state, &mut host);
-        state.panel_action(&mut host, "select", row("5", "cogo_point"));
+        state.panel_action(&mut host, row("5", "cogo_point"));
         // A change in another drawing changes nothing the panel shows: the
         // selected point and the table are the drawing in front's.
         let loads = host.loads;
@@ -1791,7 +1782,7 @@ mod tests {
         state.document_opened(&mut host);
         assert_eq!(state.selected, None);
         // The drawing in front is closed: the editor holds nothing of it.
-        state.panel_action(&mut host, "select", row("5", "cogo_point"));
+        state.panel_action(&mut host, row("5", "cogo_point"));
         state.tab_closed(&mut host);
         assert_eq!(state.selected, None);
         assert_eq!(state.front(), None);

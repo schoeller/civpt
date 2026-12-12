@@ -86,6 +86,26 @@ own that only showed a text. Now the dialogs hand the answers over and the
 editor reads them and refuses what it cannot use, where the reason is shown; a
 line typed on the command line is read as before.
 
+## Phase 5 (design gate B): typed operation arguments — declined
+
+**Decision.** Not done. The arguments of an operation item stay JSON text: the
+plugin builds a value and turns it into text for each item, and the host and the
+stand-in parse that text. Carrying the value itself would change the wire format
+of every request (a host and its plugins move together, and the host's operation
+code changes with it), for no gain in what the editor can do. It is kept as a
+possible later change of the host (see `UPSTREAM_PROPOSALS.md`).
+
+## Phase 6: one place for the remaining duplication
+
+**Decision.** The largest point number is defined once, in the editor (phase 4
+left the dialogs without it); a refusal is the contract's `OpRefusal` everywhere,
+and the two comparisons of a refusal's code that remain are the editor's own rules
+(a conflict, a point listed by groups). The action of a press on a table row
+(`select`, `activate` with the fields `ref` and `kind`) is read by the contract
+(`HostNotification::row_action`, API v65, no wire change), so the plugin compares
+no action text and reads no field key for it; before, that would have been the
+third upstream proposal.
+
 ## Layout
 
 **Decision.** The plugin stays at `plugins/civpt-sample` inside the host

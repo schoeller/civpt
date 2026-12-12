@@ -94,22 +94,16 @@ impl PointEditor {
             }
             return;
         }
+        // A row of the table was pressed (a click or a double click): the
+        // contract reads the action and the row's object out of it.
+        if let Some(action) = notification.row_action(PANEL_ID) {
+            lock(&self.state).panel_action(&mut bus, action);
+            return;
+        }
         let mut state = self.drawing(tab);
         match notification {
             // Another drawing is in front.
             HostNotification::TabActivated { .. } => state.in_front(&mut bus),
-            // A row of the table was clicked: the action carries the
-            // reference and the kind of the row's object.
-            HostNotification::PanelAction {
-                panel_id,
-                action,
-                value: Some(DialogValue::Fields(fields)),
-                ..
-            } => {
-                if panel_id == PANEL_ID {
-                    state.panel_action(&mut bus, &action, fields);
-                }
-            }
             // A whole document became resident in the tab in front: the new
             // document has nothing of the document before.
             HostNotification::DocumentOpened { .. } => state.document_opened(&mut bus),
